@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.Python
+*.egg-info/
+unprepared/
+node_modules/
+# Jupyter
+.ipynb_checkpoints/
+
+# Generated outputs (recreated by running plscl.py)
+output/
+
+# Input data files (survey CSVs may contain sensitive data)
+input/*.csv
+meta-input/
+# LaTeX build artifacts
+*.aux
+*.log
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/

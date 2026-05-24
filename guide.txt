@@ -1,0 +1,261 @@
+================================================================================
+  plscl.py — PLS-SEM Analysis Tool  |  User Guide
+================================================================================
+IMPORTANT folder
+
+input
+meta-input
+output
+unprepared
+
+OVERVIEW
+--------
+plscl.py runs a full PLS-SEM (Partial Least Squares Structural Equation
+Modeling) analysis from two inputs:
+  1. A CSV file containing raw Likert-scale survey data
+  2. A .txt file defining the model structure
+
+It produces three outputs in the output/ folder:
+  - index.html    : single-page HTML report with all results + SVG diagram
+  - diagram.tex   : LaTeX/TikZ diagram (compile separately with pdflatex)
+
+
+QUICK START
+-----------
+Run with the old-data conda environment:
+
+  /home/ilmanz/miniconda3/envs/old-data/bin/python plscl.py \
+      data.csv model.txt --bootstrap 1000 --out output
+
+Arguments:
+  data.csv          Raw survey CSV file (rows = respondents, cols = items)
+  model.txt         Model definition file (see format below)
+  --bootstrap N     Number of bootstrap iterations (default: 1000)
+                    Use 200-500 for quick testing, 5000 for publication
+  --out DIR         Output directory (default: ./output, created if needed)
+
+After running, open output/index.html in a browser to view the full report.
+To compile the LaTeX diagram:
+  pdflatex output/diagram.tex
+
+
+CSV DATA FORMAT
+---------------
+Columns are item codes using this naming pattern:
+
+  LV + Indicator + Item number
+  e.g.  X111, X112, X113, X121, X122 ...
+        ^^^                             <- LV prefix (X1)
+           ^^                           <- indicator group (X11)
+             ^                          <- item number within group
+
+Rules:
+  - Column names are case-insensitive (auto-uppercased internally)
+  - Items in the same indicator group share the same 3-char prefix
+  - Values should be numeric (Likert scale, e.g. 1-5)
+  - No header row issues — just use the standard pandas CSV read
+
+Example columns for a model with LVs X1, Z1, Z2, Y1:
+  X111 X112 X113 X121 X122 X123 X131 X132 X133
+  Z111 Z112 Z113 Z114 Z121 Z122 Z123 Z124 ...
+  Y111 Y112 Y113 Y121 Y122 Y123 ...
+
+The script automatically averages each indicator group:
+  AvX11 = mean(X111, X112, X113)
+  AvX12 = mean(X121, X122, X123)
+  ... etc.
+These averaged columns are used as manifest variables in the PLSPM model.
+
+
+MODEL DEFINITION FILE FORMAT
+-----------------------------
+The model.txt file has five sections, each started with [section_name].
+Lines starting with # are comments. Blank lines are ignored.
+
+-------- [labels] --------
+Maps LV codes to full display names. Used in the HTML report.
+
+  [labels]
+  X1 = Praktek Manajemen SDM
+  Z1 = Kompetensi Pegawai
+  Z2 = Keterlibatan Pegawai
+  Y1 = Efektivitas Organisasi
+
+-------- [indicator_labels] --------
+Optional. Maps indicator prefixes to display names (for documentation only).
+
+  [indicator_labels]
+  X11 = Kemampuan
+  X12 = Motivasi
+  X13 = Peluang
+  Z11 = Kompetensi Diri
+
+-------- [outer] --------
+The measurement model. Maps each LV to its indicator group prefixes.
+Each prefix corresponds to a group of items in the CSV.
+
+  [outer]
+  X1: X11, X12, X13
+  Z1: Z11, Z12, Z13, Z14, Z15
+  Z2: Z21, Z22, Z23
+  Y1: Y11, Y12, Y13, Y14
+
+  - LV name goes before the colon
+  - Indicator prefixes go after, comma-separated
+  - The script finds all CSV columns that start with each prefix
+
+-------- [inner] --------
+The structural model. Defines hypothesized paths between LVs.
+Optionally prefix each line with a hypothesis label.
+
+  [inner]
+  H1: X1 -> Y1
+  H2: X1 -> Z1
+  H3: X1 -> Z2
+  H4: Z1 -> Y1
+  H5: Z2 -> Y1
+
+  Format: [HypLabel:] FromLV -> ToLV
+  - HypLabel is optional (e.g. H1, H2a, H_3)
+  - The label appears on arrows in both the HTML and LaTeX diagrams
+
+-------- [indirect] --------
+Defines indirect (mediation) effects to test. Each path passes through
+one or more mediators.
+
+  [indirect]
+  H6: X1 -> Z1 -> Y1
+  H7: X1 -> Z2 -> Y1
+
+  Format: [HypLabel:] LV1 -> mediator -> LV_end
+  - Must be at least 3 LVs (one mediator minimum)
+  - P-values computed via delta method (product of path coefficients)
+  - Shown as dashed blue curves in both diagrams
+
+
+OUTPUTS EXPLAINED
+-----------------
+
+output/index.html
+  Opens in any browser. Contains:
+
+  1. Structural Model Diagram (SVG)
+     - Circles = latent variables (LVs)
+     - Rectangles = indicator groups
+     - Solid arrows = direct paths
+       - Green  = significant (p < 0.05)
+       - Red    = not significant
+     - Dashed blue = indirect/mediation paths
+     - Numbers on outer arrows = outer loadings
+
+  2. Model Fit
+     - Goodness of Fit (GoF): overall model quality, > 0.36 = large
+     - Q² (Predictive Relevance): > 0 = model has predictive relevance
+
+  3. R² Summary
+     - R-squared and adjusted R-squared per endogenous LV
+
+  4. Composite Reliability & AVE
+     - CR > 0.70 = acceptable reliability
+     - AVE > 0.50 = acceptable convergent validity
+
+  5. Hypothesis Testing Table
+     - Each direct and indirect path
+     - Columns: Estimate, t-stat, p-value, significance, 95% CI
+     - Significance: *** p<0.001  ** p<0.01  * p<0.05  ns = not significant
+
+  6. Outer Loadings (averaged indicators)
+     - Weight, loading, communality, redundancy per indicator
+
+  7. Unidimensionality
+     - Mode, number of MVs, Cronbach alpha, Dillon-Goldstein rho
+     - 1st and 2nd eigenvalues (eig_1st > 1 and >> eig_2nd = good)
+
+  8. Cross-Loadings (collapsible)
+     - Each indicator's loading on all LVs
+     - Discriminant validity: indicator should load highest on its own LV
+
+  9. Bootstrap Outer Loadings (collapsible)
+     - Mean, std error, percentiles, t-stat from bootstrap
+
+  10. Bootstrap Total Effects (collapsible)
+      - Bootstrap statistics for all total effects
+
+  11. Inner Model Full Summary (collapsible)
+      - Type (exogenous/endogenous), R², adj R², communality, redundancy, AVE
+
+  12. Per-Item Outer Loadings (collapsible)
+      - Loadings for individual items (not averaged), from a separate PLSPM run
+
+output/diagram.tex
+  TikZ diagram showing the structural model with:
+  - Circle nodes for LVs, rectangle nodes for indicator groups
+  - Outer loadings on measurement arrows
+  - Path coefficients, p-values, and significance on structural arrows
+  - Dashed blue curves for indirect effects
+
+  To compile:
+    pdflatex output/diagram.tex
+  This produces output/diagram.pdf (requires LaTeX installation with tikz).
+
+
+MODEL DESIGN NOTES
+------------------
+LV naming convention used in the oct-2024 example:
+  X  = exogenous variable (independent)
+  Z  = mediator variable
+  Y  = endogenous variable (dependent)
+
+This is just a convention — any alphanumeric LV names work.
+
+All models use Mode A (reflective measurement model), meaning arrows
+point FROM latent variable TO indicators. This is the standard for
+PLS-SEM with reflective constructs.
+
+Bootstrap p-values for direct effects:
+  - Drawn from bootstrap total effects t-statistics
+  - p = 2 * (1 - t.cdf(|t|, df = bootstrap_n - 1))
+
+Bootstrap p-values for indirect effects:
+  - Computed via delta method approximation
+  - SE = sqrt( sum of (product_of_others * std_error_i)^2 )
+  - t = indirect_effect / SE
+
+
+EXAMPLE MODEL FILE (model_example.txt)
+---------------------------------------
+See model_example.txt in this directory. It mirrors the oct-2024 dataset
+structure exactly and can be used as a template for new projects.
+
+Steps to adapt for a new dataset:
+  1. Copy model_example.txt to a new file (e.g. my_model.txt)
+  2. Update [labels] with your LV names
+  3. Update [outer] with your LV → indicator prefix mappings
+  4. Update [inner] with your hypothesized structural paths
+  5. Update [indirect] with any mediation hypotheses
+  6. Run: python plscl.py my_data.csv my_model.txt
+
+
+TROUBLESHOOTING
+---------------
+"no columns found for indicator prefix X11"
+  → The CSV column names don't match the prefix in [outer].
+    Check capitalization and prefix length.
+
+"per-item model failed"
+  → This is non-fatal. The per-item loadings section will be skipped.
+    Usually happens if a LV prefix matches too many or too few columns.
+
+Bootstrap takes very long
+  → Use --bootstrap 200 for a quick test run.
+    For final results use --bootstrap 5000.
+
+Diagram looks crowded / overlapping
+  → The auto-layout works best for 3-5 LVs. For larger models,
+    consider manually editing the positions in diagram.tex after generation.
+
+pdflatex fails on diagram.tex
+  → Ensure tikz and arrows.meta packages are installed in your LaTeX distro.
+  → Run: tlmgr install pgf  (if using TeX Live)
+
+================================================================================

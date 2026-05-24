@@ -1,0 +1,53 @@
+# PLS-SEM Model Definition
+# Example replicating the oct-2024 dataset structure
+#
+# Column naming convention in the CSV:
+#   Items are named like X111, X112, X113  (LV + Indicator + Item number)
+#   Each indicator group (e.g. X11) is averaged to AvX11 internally.
+#
+# Sections:
+#   [labels]            LV = Full Name
+#   [indicator_labels]  IndicatorCode = Full Name  (optional, for reference)
+#   [outer]             LV: ind1, ind2, ...
+#   [inner]             H1: LV_from -> LV_to
+#   [indirect]          H6: LV1 -> mediator -> LV_end
+
+[labels]
+X1 = Praktek Manajemen SDM
+Z1 = Kompetensi Pegawai
+Z2 = Keterlibatan Pegawai
+Y1 = Efektivitas Organisasi
+
+[indicator_labels]
+X11 = Kemampuan
+X12 = Motivasi
+X13 = Peluang
+Z11 = Kompetensi Diri
+Z12 = Kompetensi TIM
+Z13 = Kompetensi Perubahan
+Z14 = Kompetensi Komunikasi
+Z15 = Kompetensi Etis
+Z21 = Semangat
+Z22 = Dedikasi
+Z23 = Penyerapan
+Y11 = Produktivitas
+Y12 = Kohesi
+Y13 = Manajemen Informasi
+Y14 = Penetapan Saran
+
+[outer]
+X1: X11, X12, X13
+Z1: Z11, Z12, Z13, Z14, Z15
+Z2: Z21, Z22, Z23
+Y1: Y11, Y12, Y13, Y14
+
+[inner]
+H1: X1 -> Y1
+H2: X1 -> Z1
+H3: X1 -> Z2
+H4: Z1 -> Y1
+H5: Z2 -> Y1
+
+[indirect]
+H6: X1 -> Z1 -> Y1
+H7: X1 -> Z2 -> Y1
