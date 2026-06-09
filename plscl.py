@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """
 plscl.py — PLS-SEM Analysis Tool
-Usage: python plscl.py [data.csv model.txt] [--bootstrap N] [--out DIR]
-       Defaults: input/data.csv  input/model.txt  --bootstrap 1000  --out output
+Usage: python plscl.py [data.csv model.py] [--bootstrap N] [--out DIR] [--title NAME]
+       Defaults: input/data.csv  input/model.py  --bootstrap 1000  --out output
+                 --title defaults to the current time as HH:MM (run name shown
+                 at the top of index.html, e.g. "14:32"; pass --title to override,
+                 e.g. --title "synthetic run")
+
+Model definition can be a Python module exposing a `MODEL` dict (preferred,
+see input/model.py) or a legacy model.txt mini-DSL file (see parse_model()).
 """
 
-import sys, os, re, argparse, json, subprocess
+import sys, os, re, argparse, json, subprocess, importlib.util
+from datetime import datetime
 import numpy as np
 import pandas as pd
 import scipy.stats as stats
@@ -18,7 +25,7 @@ from plspm.mode import Mode
 
 SCRIPT_DIR    = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CSV   = os.path.join('input', 'data.csv')
-DEFAULT_MODEL = os.path.join('input', 'model.txt')
+DEFAULT_MODEL = os.path.join('input', 'model.py')
 DEFAULT_OUT   = 'output'
 
 
@@ -74,6 +81,26 @@ def parse_model(path):
                 path_nodes = [x.strip() for x in m.group(2).split('->')]
                 model['indirect'].append((hyp, path_nodes))
     return model
+
+
+def load_model(path):
+    """
+    Load a model definition from either:
+      - a .py module exposing a `MODEL` dict (preferred — see input/model.py),
+        imported directly so it can be edited/validated like any Python code, or
+      - a legacy .txt file in the [labels]/[outer]/[inner]/... mini-DSL,
+        parsed by parse_model().
+
+    Either way, returns a dict shaped like:
+      {'labels': {...}, 'indicator_labels': {...}, 'outer': {...},
+       'inner': [(hyp, from, to), ...], 'indirect': [(hyp, [lv, lv, lv]), ...]}
+    """
+    if path.endswith('.py'):
+        spec = importlib.util.spec_from_file_location('plscl_model', path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.MODEL
+    return parse_model(path)
 
 
 # ── Data Preparation ──────────────────────────────────────────────────────────
@@ -569,10 +596,11 @@ def build_diagram_html(model, measure, pvalues_df, layout, cr, ave):
      viewBox="0 0 {W} {H}" width="100%" height="100%"
      style="background:#f8fafc;border-radius:8px;display:block;cursor:default">
   <defs>
-    <marker id="d-arr"       markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#555"/></marker>
-    <marker id="d-arr-green" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#059669"/></marker>
-    <marker id="d-arr-red"   markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#ef4444"/></marker>
-    <marker id="d-arr-blue"  markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#3b82f6"/></marker>
+    <marker id="d-arr"          markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#555"/></marker>
+    <marker id="d-arr-green"    markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#059669"/></marker>
+    <marker id="d-arr-red"      markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#ef4444"/></marker>
+    <marker id="d-arr-blue"     markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#3b82f6"/></marker>
+    <marker id="d-arr-red-dash" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto"><polygon points="0 0,10 3.5,0 7" fill="#ef4444"/></marker>
   </defs>
   <g id="diagram-content"></g>
 </svg>
@@ -599,6 +627,14 @@ def build_diagram_html(model, measure, pvalues_df, layout, cr, ave):
 
   let drag = null; /* {{id, ox, oy, moved}} */
   let selected = null;
+
+  /* ── group/tether state (default: all LVs locked to their indicators) ── */
+  const locked = {{}};
+  Object.keys(D.lv).forEach(k => {{ locked[k] = true; }});
+  let groupOffsets = {{}};
+
+  /* ── edge tooltip data registry (rebuilt each render) ── */
+  let edgeData = [];
 
   /* ── geometry ─────────────────────────────────────────────────────────── */
   function circleEdge(cx, cy, r, tx, ty) {{
@@ -629,23 +665,26 @@ def build_diagram_html(model, measure, pvalues_df, layout, cr, ave):
   const sigCol  = p => (p===null||p>=0.05) ? '#dc2626' : '#059669';
   const markSig = p => (p===null||p>=0.05) ? 'url(#d-arr-red)' : 'url(#d-arr-green)';
 
-  /* Convert H1 → H₁, H2a → H₂ₐ using Unicode subscripts */
   const _sub = {{'0':'₀','1':'₁','2':'₂','3':'₃','4':'₄','5':'₅','6':'₆','7':'₇','8':'₈','9':'₉','a':'ₐ','b':'ᵦ'}};
   function fmtHyp(h) {{ return h.replace(/[0-9ab]/g, c => _sub[c]||c); }}
+
+  /* ── diagram font scale (default 1.0) ─────────────────────────────────── */
+  let _fsc = 1.0;
 
   function txt(x,y,s,sz,fill,anchor,bold,italic) {{
     const fw = bold   ? 'font-weight="bold"'   : '';
     const fi = italic ? 'font-style="italic"'  : '';
     return `<text x="${{x.toFixed(1)}}" y="${{y.toFixed(1)}}" text-anchor="${{anchor||'middle'}}"
-      font-size="${{sz}}" fill="${{fill}}" ${{fw}} ${{fi}}
+      font-size="${{(sz*_fsc).toFixed(1)}}" fill="${{fill}}" ${{fw}} ${{fi}}
       font-family="system-ui,sans-serif" style="pointer-events:none">${{s}}</text>`;
   }}
 
   /* ── render ───────────────────────────────────────────────────────────── */
   function render() {{
     let out = [];
+    edgeData = [];
 
-    /* 1 — indirect curved arrows */
+    /* 1 — indirect curved arrows (hit-area + visible) */
     D.indirect.forEach(edge => {{
       const f=edge.path[0], t=edge.path[edge.path.length-1];
       const fp=pos[f], tp=pos[t], fr=D.lv[f].r, tr=D.lv[t].r;
@@ -653,12 +692,18 @@ def build_diagram_html(model, measure, pvalues_df, layout, cr, ave):
       const e2=circleRecv(tp.x,tp.y,tr,fp.x,fp.y,12);
       const cx=(s.x+e2.x)/2;
       const cy = edge.medAbove ? Math.min(s.y,e2.y)-70 : Math.max(s.y,e2.y)+70;
-      const col = (edge.p!==null&&edge.p<0.05) ? '#2563eb' : '#7c3aed';
+      const sig2 = (edge.p!==null&&edge.p<0.05);
+      const col = sig2 ? '#2563eb' : '#ef4444';
+      const mrkr = sig2 ? 'url(#d-arr-blue)' : 'url(#d-arr-red-dash)';
       const pLbl = edge.p!==null ? (edge.p<0.001?'p<0.001':'p='+edge.p.toFixed(3)) : '—';
       const hypPart = edge.hyp ? fmtHyp(edge.hyp)+' ' : '';
       const lbl = hypPart+edge.est.toFixed(3)+' '+edge.sig+' '+pLbl;
+      const eid = edgeData.length;
+      edgeData.push({{type:'indirect', edge}});
       out.push(`<path d="M${{s.x.toFixed(1)}},${{s.y.toFixed(1)}} Q${{cx.toFixed(1)}},${{cy.toFixed(1)}} ${{e2.x.toFixed(1)}},${{e2.y.toFixed(1)}}"
-        fill="none" stroke="${{col}}" stroke-width="1.8" stroke-dasharray="7,3" marker-end="url(#d-arr-blue)"/>`);
+        fill="none" stroke="transparent" stroke-width="14" data-eid="${{eid}}" class="ehit" style="cursor:crosshair"/>`);
+      out.push(`<path d="M${{s.x.toFixed(1)}},${{s.y.toFixed(1)}} Q${{cx.toFixed(1)}},${{cy.toFixed(1)}} ${{e2.x.toFixed(1)}},${{e2.y.toFixed(1)}}"
+        fill="none" stroke="${{col}}" stroke-width="1.8" stroke-dasharray="7,3" marker-end="${{mrkr}}" style="pointer-events:none"/>`);
       out.push(txt(cx,cy-9,lbl,10,col,'middle'));
     }});
 
@@ -670,16 +715,17 @@ def build_diagram_html(model, measure, pvalues_df, layout, cr, ave):
       const e2=circleRecv(tp.x,tp.y,tr,fp.x,fp.y,12);
       const mx=(s.x+e2.x)/2, my=(s.y+e2.y)/2;
       const col = sigCol(edge.p);
+      const eid = edgeData.length;
+      edgeData.push({{type:'direct', edge}});
       out.push(`<line x1="${{s.x.toFixed(1)}}" y1="${{s.y.toFixed(1)}}" x2="${{e2.x.toFixed(1)}}" y2="${{e2.y.toFixed(1)}}"
-        stroke="${{col}}" stroke-width="2.5" marker-end="${{markSig(edge.p)}}"/>`);
-      /* Hypothesis label: H₁ in green (sig) or red+italic (ns) */
+        stroke="transparent" stroke-width="14" data-eid="${{eid}}" class="ehit" style="cursor:crosshair"/>`);
+      out.push(`<line x1="${{s.x.toFixed(1)}}" y1="${{s.y.toFixed(1)}}" x2="${{e2.x.toFixed(1)}}" y2="${{e2.y.toFixed(1)}}"
+        stroke="${{col}}" stroke-width="2.5" marker-end="${{markSig(edge.p)}}" style="pointer-events:none"/>`);
       if (edge.hyp) {{
         const ns = (edge.p===null||edge.p>=0.05);
         out.push(txt(mx,my-17,fmtHyp(edge.hyp),13,col,'middle',true,ns));
       }}
-      /* Coefficient + sig stars */
       out.push(txt(mx,my-4,edge.coef.toFixed(3)+' '+edge.sig,10,col,'middle'));
-      /* P-value line */
       const pStr = edge.p===null ? 'p=—' : (edge.p<0.001?'p<0.001':'p='+edge.p.toFixed(3));
       out.push(txt(mx,my+9,pStr,9,col,'middle',false,false));
     }});
@@ -690,8 +736,12 @@ def build_diagram_html(model, measure, pvalues_df, layout, cr, ave):
       const s=circleEdge(lvp.x,lvp.y,D.lv[d.lv].r,rc.x,rc.y);
       const e2=rectEdge(id,lvp.x,lvp.y);
       const mx=(s.x+e2.x)/2, my=(s.y+e2.y)/2;
+      const eid = edgeData.length;
+      edgeData.push({{type:'indicator', indId:id, ind:d}});
       out.push(`<line x1="${{s.x.toFixed(1)}}" y1="${{s.y.toFixed(1)}}" x2="${{e2.x.toFixed(1)}}" y2="${{e2.y.toFixed(1)}}"
-        stroke="#94a3b8" stroke-width="1.5" marker-end="url(#d-arr)"/>`);
+        stroke="transparent" stroke-width="12" data-eid="${{eid}}" class="ehit" style="cursor:crosshair"/>`);
+      out.push(`<line x1="${{s.x.toFixed(1)}}" y1="${{s.y.toFixed(1)}}" x2="${{e2.x.toFixed(1)}}" y2="${{e2.y.toFixed(1)}}"
+        stroke="#94a3b8" stroke-width="1.5" marker-end="url(#d-arr)" style="pointer-events:none"/>`);
       out.push(txt(mx,my-4,d.loading.toFixed(2),9,'#64748b','middle'));
     }});
 
@@ -703,21 +753,29 @@ def build_diagram_html(model, measure, pvalues_df, layout, cr, ave):
         rx="4" fill="${{isSel?'#eff6ff':'white'}}" stroke="${{sc}}" stroke-width="${{sw}}"
         data-nid="${{id}}" class="nd" style="cursor:grab"/>`);
       out.push(`<text x="${{(p.x+d.w/2).toFixed(1)}}" y="${{(p.y+d.h/2+4.5).toFixed(1)}}"
-        text-anchor="middle" font-size="11" fill="#374151" font-family="system-ui,sans-serif"
+        text-anchor="middle" font-size="${{(11*_fsc).toFixed(1)}}" fill="#374151" font-family="system-ui,sans-serif"
         data-nid="${{id}}" class="nd" style="cursor:grab;pointer-events:all">${{id}}</text>`);
     }});
 
-    /* 5 — LV circles (draggable, on top) */
+    /* 5 — LV circles with label + lock badge (draggable, on top) */
     Object.entries(D.lv).forEach(([id,d]) => {{
       const p=pos[id], isSel=(selected===id);
       const sc=isSel?'#1d4ed8':'#3b82f6', sw=isSel?3.5:2.5;
+      const lk=locked[id];
       out.push(`<circle cx="${{p.x.toFixed(1)}}" cy="${{p.y.toFixed(1)}}" r="${{d.r}}"
         fill="#eff6ff" stroke="${{sc}}" stroke-width="${{sw}}"
         data-nid="${{id}}" class="nd" style="cursor:grab"/>`);
-      out.push(`<text x="${{p.x.toFixed(1)}}" y="${{(p.y+5).toFixed(1)}}"
-        text-anchor="middle" font-size="13" fill="#1e40af" font-weight="bold"
+      out.push(`<text x="${{p.x.toFixed(1)}}" y="${{(p.y-2).toFixed(1)}}"
+        text-anchor="middle" font-size="${{(13*_fsc).toFixed(1)}}" fill="#1e40af" font-weight="bold"
         font-family="system-ui,sans-serif" data-nid="${{id}}" class="nd"
         style="cursor:grab;pointer-events:all">${{id}}</text>`);
+      out.push(`<rect x="${{(p.x-13).toFixed(1)}}" y="${{(p.y+11).toFixed(1)}}" width="26" height="16" rx="5"
+        fill="${{lk?'#dbeafe':'#f1f5f9'}}" stroke="${{lk?'#3b82f6':'#cbd5e1'}}" stroke-width="1.2"
+        data-lock="${{id}}" class="lktog" style="cursor:pointer"/>`);
+      out.push(`<text x="${{p.x.toFixed(1)}}" y="${{(p.y+22).toFixed(1)}}"
+        text-anchor="middle" font-size="${{(10*_fsc).toFixed(1)}}" fill="${{lk?'#1d4ed8':'#6b7280'}}"
+        font-family="system-ui,sans-serif" data-lock="${{id}}" class="lktog"
+        style="cursor:pointer;pointer-events:all">${{lk?'🔒':'🔓'}}</text>`);
     }});
 
     grp.innerHTML = out.join('\\n');
@@ -726,14 +784,29 @@ def build_diagram_html(model, measure, pvalues_df, layout, cr, ave):
       el.addEventListener('mousedown',  onDown);
       el.addEventListener('touchstart', onTouch, {{passive:false}});
     }});
+    grp.querySelectorAll('.lktog').forEach(el => {{
+      el.addEventListener('click', e => {{
+        e.stopPropagation();
+        const lid = el.dataset.lock;
+        locked[lid] = !locked[lid];
+        render();
+      }});
+      el.addEventListener('mousedown', e => e.stopPropagation());
+    }});
+    grp.querySelectorAll('.ehit').forEach(el => {{
+      el.addEventListener('mouseover', showLineTip);
+      el.addEventListener('mouseout',  hideLineTip);
+      el.addEventListener('mousemove', moveLineTip);
+    }});
   }}
 
-  /* ── info panel ───────────────────────────────────────────────────────── */
+  /* ── info panel (click on node) ──────────────────────────────────────── */
   function showInfo(id) {{
     selected = id;
     let h = '';
     if (D.lv[id]) {{
       const d=D.lv[id];
+      const lkTxt = locked[id] ? '🔒 Indicators grouped' : '🔓 Indicators free';
       h = `<strong style="color:#1e40af">${{id}}</strong>&nbsp;
            <span style="color:#64748b;font-size:0.72rem">${{d.fullLabel}}</span>
            <hr style="margin:6px 0;border-color:#e2e8f0">
@@ -742,7 +815,8 @@ def build_diagram_html(model, measure, pvalues_df, layout, cr, ave):
            <tr><td>CR</td><td style="text-align:right;font-weight:600">${{fmtN(d.cr)}}</td></tr>
            <tr><td>AVE</td><td style="text-align:right;font-weight:600">${{fmtN(d.ave)}}</td></tr>
            </table>
-           <div style="margin-top:6px;color:#64748b;font-size:0.72rem">Click+drag to move</div>`;
+           <div style="margin-top:6px;color:#3b82f6;font-size:0.72rem">${{lkTxt}}</div>
+           <div style="margin-top:3px;color:#64748b;font-size:0.72rem">Click+drag to move · click 🔒 to toggle</div>`;
     }} else if (D.ind[id]) {{
       const d=D.ind[id];
       h = `<strong style="color:#374151">${{id}}</strong>&nbsp;
@@ -761,6 +835,71 @@ def build_diagram_html(model, measure, pvalues_df, layout, cr, ave):
     render();
   }}
 
+  /* ── line hover tooltip ───────────────────────────────────────────────── */
+  /* NOTE: line-tip div lives outside this script block — use lazy lookup    */
+  let _lineTip = null;
+  function lineTip() {{ return _lineTip || (_lineTip = document.getElementById('line-tip')); }}
+
+  function showLineTip(e) {{
+    const data = edgeData[+e.currentTarget.dataset.eid];
+    if (!data) return;
+    lineTip().innerHTML = buildTipHtml(data);
+    lineTip().style.display = 'block';
+    moveLineTip(e);
+  }}
+  function hideLineTip() {{ lineTip().style.display = 'none'; }}
+  function moveLineTip(e) {{
+    const tip = lineTip();
+    const x = e.clientX+16, y = e.clientY-12;
+    const vw = window.innerWidth, vh = window.innerHeight;
+    const tw = tip.offsetWidth||210, th = tip.offsetHeight||160;
+    tip.style.left = (x+tw > vw-6 ? e.clientX-tw-12 : x) + 'px';
+    tip.style.top  = (y+th > vh-6 ? e.clientY-th-12 : y) + 'px';
+  }}
+  function buildTipHtml(data) {{
+    const row = (k,v) =>
+      `<tr><td style="color:#64748b;padding:2px 0;white-space:nowrap">${{k}}</td>
+       <td style="text-align:right;font-weight:600;padding:2px 0 2px 14px">${{v}}</td></tr>`;
+    let title='', sub='', rows='';
+    if (data.type === 'direct') {{
+      const e=data.edge;
+      const sc2 = (e.p===null||e.p>=0.05) ? '#dc2626' : '#059669';
+      title = (e.hyp ? fmtHyp(e.hyp)+'&nbsp;&nbsp;' : '') + `${{e.from}} &rarr; ${{e.to}}`;
+      sub   = 'Direct structural path';
+      rows  = [
+        row('Coefficient', e.coef.toFixed(4)),
+        row('t-statistic', e.t.toFixed(4)),
+        row('p-value',     fmtP(e.p)),
+        row('Significance',`<span style="color:${{sc2}};font-weight:700">${{e.sig}}</span>`),
+        row('95% CI',      (!isNaN(e.ci_lo) ? `[${{e.ci_lo.toFixed(4)}}, ${{e.ci_hi.toFixed(4)}}]` : '—')),
+      ].join('');
+    }} else if (data.type === 'indirect') {{
+      const e=data.edge;
+      const sc2 = (e.p===null||e.p>=0.05) ? '#ef4444' : '#2563eb';
+      title = (e.hyp ? fmtHyp(e.hyp)+'&nbsp;&nbsp;' : '') + e.path.join(' &rarr; ');
+      sub   = 'Indirect / mediation path';
+      rows  = [
+        row('Estimate',    e.est.toFixed(4)),
+        row('t-statistic', e.t.toFixed(4)),
+        row('p-value',     fmtP(e.p)),
+        row('Significance',`<span style="color:${{sc2}};font-weight:700">${{e.sig}}</span>`),
+      ].join('');
+    }} else {{
+      const d=data.ind, id=data.indId;
+      title = `${{d.lv}} &rarr; ${{id}}`;
+      sub   = d.fullLabel;
+      rows  = [
+        row('Loading',     d.loading.toFixed(4)),
+        row('Weight',      d.weight.toFixed(4)),
+        row('Communality', d.communality.toFixed(4)),
+        row('Redundancy',  d.redundancy.toFixed(4)),
+      ].join('');
+    }}
+    return `<div style="font-weight:700;font-size:0.82rem;color:#1e40af;margin-bottom:2px">${{title}}</div>
+      <div style="font-size:0.71rem;color:#64748b;margin-bottom:6px">${{sub}}</div>
+      <table style="width:100%;border-collapse:collapse;font-size:0.77rem">${{rows}}</table>`;
+  }}
+
   /* ── SVG coordinate helper (uses viewBox so scaling is always correct) ── */
   function svgPt(e) {{
     const r  = svg.getBoundingClientRect();
@@ -776,17 +915,27 @@ def build_diagram_html(model, measure, pvalues_df, layout, cr, ave):
     const id=e.currentTarget.dataset.nid; if(!id) return;
     const p=svgPt(e);
     drag={{id, ox:p.x-pos[id].x, oy:p.y-pos[id].y, moved:false}};
+    groupOffsets = {{}};
+    if (D.lv[id] && locked[id]) {{
+      Object.entries(D.ind).forEach(([indId, d]) => {{
+        if (d.lv === id) groupOffsets[indId] = {{dx:pos[indId].x-pos[id].x, dy:pos[indId].y-pos[id].y}};
+      }});
+    }}
   }}
   window.addEventListener('mousemove', e => {{
     if (!drag) return;
-    drag.moved=true;
+    drag.moved = true;
     const p=svgPt(e);
-    pos[drag.id].x=p.x-drag.ox; pos[drag.id].y=p.y-drag.oy;
+    const nx=p.x-drag.ox, ny=p.y-drag.oy;
+    pos[drag.id].x=nx; pos[drag.id].y=ny;
+    Object.entries(groupOffsets).forEach(([indId, off]) => {{
+      pos[indId].x = nx+off.dx; pos[indId].y = ny+off.dy;
+    }});
     render();
   }});
   window.addEventListener('mouseup', () => {{
     if (drag && !drag.moved) showInfo(drag.id);
-    drag=null;
+    drag=null; groupOffsets={{}};
   }});
 
   /* ── touch drag ───────────────────────────────────────────────────────── */
@@ -796,15 +945,29 @@ def build_diagram_html(model, measure, pvalues_df, layout, cr, ave):
     const id=e.currentTarget.dataset.nid; if(!id) return;
     const p=svgPt(e.touches[0]);
     drag={{id, ox:p.x-pos[id].x, oy:p.y-pos[id].y, moved:false}};
+    groupOffsets = {{}};
+    if (D.lv[id] && locked[id]) {{
+      Object.entries(D.ind).forEach(([indId, d]) => {{
+        if (d.lv === id) groupOffsets[indId] = {{dx:pos[indId].x-pos[id].x, dy:pos[indId].y-pos[id].y}};
+      }});
+    }}
   }}
   svg.addEventListener('touchmove', e => {{
     if (!drag||e.touches.length!==1) return;
     e.preventDefault(); drag.moved=true;
     const p=svgPt(e.touches[0]);
-    pos[drag.id].x=p.x-drag.ox; pos[drag.id].y=p.y-drag.oy;
+    const nx=p.x-drag.ox, ny=p.y-drag.oy;
+    pos[drag.id].x=nx; pos[drag.id].y=ny;
+    Object.entries(groupOffsets).forEach(([indId, off]) => {{
+      pos[indId].x = nx+off.dx; pos[indId].y = ny+off.dy;
+    }});
     render();
   }}, {{passive:false}});
-  svg.addEventListener('touchend', () => {{ drag=null; }});
+  svg.addEventListener('touchend', () => {{ drag=null; groupOffsets={{}}; }});
+
+  /* expose font-scale to outer scope so toolbar buttons can call diagFontSize() */
+  window._diagSetFsc = function(v) {{ _fsc = v; render(); }};
+  window._diagGetFsc = function() {{ return _fsc; }};
 
   render();
 }})();
@@ -981,6 +1144,9 @@ CSS = """
 body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
        background: #f1f5f9; color: #1e293b; padding: 20px; }
 h1 { font-size: 1.6rem; color: #1e40af; margin-bottom: 4px; }
+.run-title { display:inline-block; background:#1e40af; color:#fff; font-weight:600;
+             font-size:0.8rem; letter-spacing:.03em; text-transform:uppercase;
+             padding:4px 12px; border-radius:999px; margin:4px 0 10px; }
 .sub { color: #64748b; font-size: 0.85rem; margin-bottom: 22px; }
 .card { background: white; border-radius: 10px; padding: 20px;
         box-shadow: 0 1px 4px rgba(0,0,0,.07); margin-bottom: 16px; }
@@ -1068,8 +1234,269 @@ def _pv_table(pvalues_df):
     return f'<table class="tbl"><thead>{hdr}</thead><tbody>{"".join(rows)}</tbody></table>'
 
 
+def compute_descriptive_stats(df, model, item_groups, meta_df=None):
+    """
+    Build HTML snippets for:
+      1. Respondent profile from meta_df (demographics)
+      2. Per-item Likert descriptive statistics (mean, std, response distribution)
+    Returns a combined HTML string ready to embed in the report.
+    """
+    df_u = df.copy()
+    df_u.columns = df_u.columns.str.upper()
+    ind_labels = model.get('indicator_labels', {})
+    lv_labels  = model.get('labels', {})
+
+    # ── 1. Demographics ────────────────────────────────────────────────────────
+    demo_html = ''
+    if meta_df is not None:
+        # Map raw column names to short display names
+        cat_cols = {
+            'Jenis Kelamin':         'Jenis Kelamin (Sex)',
+            'Pendidikan Terakhir':   'Pendidikan Terakhir (Education)',
+            'Pangkat':               'Pangkat (Rank)',
+            'Status Perkawinan':     'Status Perkawinan (Marital Status)',
+        }
+        num_cols = {
+            'Usia Bapak/Ibu saat ini (Tahun)':         'Usia (Age, years)',
+            'Masa Kerja Bapak/Ibu saat ini (Tahun)':   'Masa Kerja (Tenure, years)',
+        }
+
+        n_total = len(meta_df)
+        cat_tables = []
+        for raw_col, display in cat_cols.items():
+            if raw_col not in meta_df.columns:
+                continue
+            # Normalise whitespace and case for grouping
+            s = meta_df[raw_col].astype(str).str.strip().str.title()
+            vc = s.value_counts()
+            rows_html = ''
+            for val, cnt in vc.items():
+                pct = 100 * cnt / n_total
+                rows_html += (
+                    f'<tr><td>{val}</td>'
+                    f'<td style="text-align:right">{cnt}</td>'
+                    f'<td style="text-align:right">{pct:.1f}%</td></tr>'
+                )
+            cat_tables.append(f'''
+<div style="flex:1;min-width:200px">
+  <h3 style="font-size:.85rem;color:#374151;margin-bottom:6px">{display}</h3>
+  <table class="tbl">
+    <thead><tr><th>Kategori</th><th style="text-align:right">n</th><th style="text-align:right">%</th></tr></thead>
+    <tbody>{rows_html}</tbody>
+  </table>
+</div>''')
+
+        num_rows_html = ''
+        for raw_col, display in num_cols.items():
+            if raw_col not in meta_df.columns:
+                continue
+            s = pd.to_numeric(meta_df[raw_col], errors='coerce').dropna()
+            # Remove obvious entry errors (years < 1 or > 80 for age, > 60 for tenure)
+            if 'Usia' in raw_col:
+                s = s[(s >= 17) & (s <= 75)]
+            else:
+                s = s[(s >= 0) & (s <= 55)]
+            num_rows_html += (
+                f'<tr><td>{display}</td>'
+                f'<td style="text-align:right">{len(s)}</td>'
+                f'<td style="text-align:right">{s.mean():.1f}</td>'
+                f'<td style="text-align:right">{s.median():.1f}</td>'
+                f'<td style="text-align:right">{s.std():.1f}</td>'
+                f'<td style="text-align:right">{int(s.min())}</td>'
+                f'<td style="text-align:right">{int(s.max())}</td></tr>'
+            )
+        num_table = ''
+        if num_rows_html:
+            num_table = f'''
+<div style="margin-top:14px">
+  <h3 style="font-size:.85rem;color:#374151;margin-bottom:6px">Numerik</h3>
+  <table class="tbl">
+    <thead><tr>
+      <th>Variabel</th><th style="text-align:right">n*</th>
+      <th style="text-align:right">Mean</th><th style="text-align:right">Median</th>
+      <th style="text-align:right">SD</th>
+      <th style="text-align:right">Min</th><th style="text-align:right">Max</th>
+    </tr></thead>
+    <tbody>{num_rows_html}</tbody>
+  </table>
+  <p class="legend">* outlier entries excluded from numeric summaries</p>
+</div>'''
+
+        demo_html = f'''
+<div class="card">
+  <h2>Profil Responden (N = {n_total})</h2>
+  <div style="display:flex;gap:16px;flex-wrap:wrap">
+    {''.join(cat_tables)}
+  </div>
+  {num_table}
+</div>'''
+
+    # ── 2. Item-level descriptive statistics ───────────────────────────────────
+    # Columns 0-7 hold plain sortable values (text/numbers); 8-12 (Likert % distribution)
+    # contain composite HTML and are left unsortable.
+    _sortable_cols = ['Item', 'Indikator', 'LV', 'N', 'Mean', 'SD', 'Min', 'Max']
+    _sort_th = ''.join(
+        f'<th style="{"text-align:right;" if i >= 3 else ""}cursor:pointer;user-select:none" '
+        f'onclick="sortItemsTable(this,{i})" data-col="{i}">{name} '
+        f'<span class="sort-arrow">&#8597;</span></th>'
+        for i, name in enumerate(_sortable_cols)
+    )
+    header = (
+        f'<tr>{_sort_th}'
+        '<th style="text-align:right">1</th>'
+        '<th style="text-align:right">2</th>'
+        '<th style="text-align:right">3</th>'
+        '<th style="text-align:right">4</th>'
+        '<th style="text-align:right">5</th>'
+        '</tr>'
+    )
+    item_rows = []
+    row_idx = 0
+    for lv, indicators in model['outer'].items():
+        lv_label = lv_labels.get(lv, lv)
+        lv_series = []
+        lv_n_items = 0
+        for ind in indicators:
+            ind_u = ind.upper()
+            ind_label = ind_labels.get(ind_u, ind_u)
+            cols = item_groups.get(ind_u, [])
+            cols = [c for c in cols if c in df_u.columns]
+            lv_n_items += len(cols)
+            # collect per-item stats for the indicator summary row
+            ind_series = []
+            for col in cols:
+                s = pd.to_numeric(df_u[col], errors='coerce').dropna()
+                lv_series.append(s)
+                n   = len(s)
+                mn  = s.mean()
+                sd  = s.std()
+                mn_ = s.min()
+                mx  = s.max()
+                vc  = s.value_counts()
+                ind_series.append((s, vc, n))
+                def _pct(v, _vc=vc, _n=n):
+                    cnt = int(_vc.get(v, 0))
+                    return f'{cnt}<br><span style="color:#94a3b8;font-size:.7rem">{100*cnt/_n:.0f}%</span>' if _n else '—'
+                row_idx += 1
+                item_rows.append(
+                    f'<tr data-row="{row_idx}">'
+                    f'<td style="font-weight:600">{col}</td>'
+                    f'<td style="color:#475569">{ind_u} {ind_label}</td>'
+                    f'<td style="color:#1e40af">{lv} {lv_label}</td>'
+                    f'<td style="text-align:right">{n}</td>'
+                    f'<td style="text-align:right">{mn:.2f}</td>'
+                    f'<td style="text-align:right">{sd:.2f}</td>'
+                    f'<td style="text-align:right">{int(mn_)}</td>'
+                    f'<td style="text-align:right">{int(mx)}</td>'
+                    f'<td style="text-align:right">{_pct(1)}</td>'
+                    f'<td style="text-align:right">{_pct(2)}</td>'
+                    f'<td style="text-align:right">{_pct(3)}</td>'
+                    f'<td style="text-align:right">{_pct(4)}</td>'
+                    f'<td style="text-align:right">{_pct(5)}</td>'
+                    f'</tr>'
+                )
+            # indicator summary row (pooled across all items in this indicator)
+            if ind_series:
+                all_s = pd.concat([s for s, vc, n in ind_series])
+                i_n   = len(all_s)
+                i_mn  = all_s.mean()
+                i_sd  = all_s.std()
+                i_min = int(all_s.min())
+                i_max = int(all_s.max())
+                all_vc = all_s.value_counts()
+                def _ind_pct(v, _vc=all_vc, _n=i_n):
+                    cnt = int(_vc.get(v, 0))
+                    return (
+                        f'<b>{cnt}</b><br>'
+                        f'<span style="color:#475569;font-size:.7rem">{100*cnt/_n:.1f}%</span>'
+                    ) if _n else '—'
+                n_items = len(cols)
+                row_idx += 1
+                item_rows.append(
+                    f'<tr data-row="{row_idx}" style="background:#f0f4ff;border-top:2px solid #c7d2fe">'
+                    f'<td style="font-weight:700;color:#1e40af;font-size:.8rem">'
+                    f'&#x21b3; Rata-rata {ind_u}<br>'
+                    f'<span style="font-weight:400;color:#64748b;font-size:.7rem">({n_items} item)</span></td>'
+                    f'<td style="color:#1e40af;font-weight:600">{ind_u} {ind_label}</td>'
+                    f'<td style="color:#1e40af">{lv} {lv_label}</td>'
+                    f'<td style="text-align:right;font-weight:700">{i_n // n_items if n_items else i_n}</td>'
+                    f'<td style="text-align:right;font-weight:700">{i_mn:.2f}</td>'
+                    f'<td style="text-align:right;font-weight:700">{i_sd:.2f}</td>'
+                    f'<td style="text-align:right">{i_min}</td>'
+                    f'<td style="text-align:right">{i_max}</td>'
+                    f'<td style="text-align:right">{_ind_pct(1)}</td>'
+                    f'<td style="text-align:right">{_ind_pct(2)}</td>'
+                    f'<td style="text-align:right">{_ind_pct(3)}</td>'
+                    f'<td style="text-align:right">{_ind_pct(4)}</td>'
+                    f'<td style="text-align:right">{_ind_pct(5)}</td>'
+                    f'</tr>'
+                )
+
+        # variable (LV) summary row (pooled across all items of all its indicators)
+        if lv_series:
+            all_s = pd.concat(lv_series)
+            v_n   = len(all_s)
+            v_mn  = all_s.mean()
+            v_sd  = all_s.std()
+            v_min = int(all_s.min())
+            v_max = int(all_s.max())
+            v_vc  = all_s.value_counts()
+            def _lv_pct(v, _vc=v_vc, _n=v_n):
+                cnt = int(_vc.get(v, 0))
+                return (
+                    f'<b>{cnt}</b><br>'
+                    f'<span style="color:#1e3a8a;font-size:.7rem">{100*cnt/_n:.1f}%</span>'
+                ) if _n else '—'
+            n_indicators = len(indicators)
+            row_idx += 1
+            item_rows.append(
+                f'<tr data-row="{row_idx}" style="background:#dbeafe;border-top:3px solid #3b82f6;border-bottom:3px solid #3b82f6">'
+                f'<td style="font-weight:800;color:#1e3a8a;font-size:.82rem">'
+                f'&#x21d2; Rata-rata {lv}<br>'
+                f'<span style="font-weight:400;color:#475569;font-size:.7rem">'
+                f'({n_indicators} indikator, {lv_n_items} item)</span></td>'
+                f'<td style="color:#1e3a8a">&mdash;</td>'
+                f'<td style="color:#1e3a8a;font-weight:800">{lv} {lv_label}</td>'
+                f'<td style="text-align:right;font-weight:800">{v_n // lv_n_items if lv_n_items else v_n}</td>'
+                f'<td style="text-align:right;font-weight:800">{v_mn:.2f}</td>'
+                f'<td style="text-align:right;font-weight:800">{v_sd:.2f}</td>'
+                f'<td style="text-align:right">{v_min}</td>'
+                f'<td style="text-align:right">{v_max}</td>'
+                f'<td style="text-align:right">{_lv_pct(1)}</td>'
+                f'<td style="text-align:right">{_lv_pct(2)}</td>'
+                f'<td style="text-align:right">{_lv_pct(3)}</td>'
+                f'<td style="text-align:right">{_lv_pct(4)}</td>'
+                f'<td style="text-align:right">{_lv_pct(5)}</td>'
+                f'</tr>'
+            )
+
+    items_table_html = (
+        f'<table class="tbl" id="items-desc-tbl"><thead>{header}</thead>'
+        f'<tbody id="items-desc-body">{"".join(item_rows)}</tbody></table>'
+    )
+
+    item_desc_html = f'''
+<div class="card">
+  <details open><summary><h2>Statistik Deskriptif Item (Rata-rata &amp; Distribusi Respons)</h2></summary>
+  <p class="legend" style="margin:6px 0 8px">
+    Kolom 1–5 menunjukkan jumlah responden dan persentase yang memilih nilai tersebut pada skala Likert.
+    Klik judul kolom (mis. <strong>Mean</strong>) untuk mengurutkan &mdash; berguna untuk melihat
+    rata-rata tertinggi/terendah. Gunakan tombol di bawah untuk mengembalikan ke urutan
+    pengelompokan asli (Item &rarr; Indikator &rarr; Variabel).
+  </p>
+  <div class="tbl-toolbar">
+    <button type="button" class="btn-tool" onclick="resetItemsTable()">&#8634; Kembalikan urutan kelompok</button>
+  </div>
+  <div class="ov" style="margin-top:4px">{items_table_html}</div>
+  </details>
+</div>'''
+
+    return demo_html + item_desc_html
+
+
 def generate_html(model, df_raw, measure, b_measure, items_measure,
-                  cr, ave, pvalues_df, layout, bootstrap_n, outdir):
+                  cr, ave, pvalues_df, layout, bootstrap_n, outdir,
+                  desc_html='', run_title=''):
 
     diagram = build_diagram_html(model, measure, pvalues_df, layout, cr, ave)
 
@@ -1100,17 +1527,45 @@ def generate_html(model, df_raw, measure, b_measure, items_measure,
     n_obs = len(df_raw)
     lv_list = ', '.join(model['outer'].keys())
 
+    # Raw data section (sortable, closed by default)
+    raw_cols = list(df_raw.columns)
+    raw_th = ''.join(
+        f'<th onclick="sortRawTable(this)" style="cursor:pointer;user-select:none" data-col="{i}">'
+        f'{col} <span class="sort-arrow">&#8597;</span></th>'
+        for i, col in enumerate(raw_cols)
+    )
+    raw_rows_html = ''
+    for row_vals in df_raw.itertuples(index=False):
+        cells = ''.join(f'<td style="text-align:right">{v}</td>' for v in row_vals)
+        raw_rows_html += f'<tr>{cells}</tr>'
+    raw_data_section = f'''
+<div class="card">
+  <details><summary><h2>Data Mentah (Raw Data, N={n_obs})</h2></summary>
+  <p class="legend" style="margin:6px 0 8px">Klik judul kolom untuk mengurutkan. Kolom: {len(raw_cols)} &nbsp;|&nbsp; Baris: {n_obs}</p>
+  <div class="ov" style="margin-top:4px">
+    <table class="tbl" id="raw-data-tbl">
+      <thead><tr>{raw_th}</tr></thead>
+      <tbody id="raw-data-body">{raw_rows_html}</tbody>
+    </table>
+  </div>
+  </details>
+</div>'''
+
+    title_suffix = f' — {run_title}' if run_title else ''
+    run_banner = f'<p class="run-title">{run_title}</p>' if run_title else ''
+
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PLS-SEM Report</title>
+<title>PLS-SEM Report{title_suffix}</title>
 <style>{CSS}</style>
 </head>
 <body>
 
 <h1>PLS-SEM Analysis Report</h1>
+{run_banner}
 <p class="sub">
   Bootstrap iterations: {bootstrap_n} &nbsp;|&nbsp;
   N = {n_obs} observations &nbsp;|&nbsp;
@@ -1122,16 +1577,36 @@ def generate_html(model, df_raw, measure, b_measure, items_measure,
   <div class="diag-toolbar">
     <button class="btn-tool" id="btn-fit-vp" onclick="toggleFitViewport()">&#8596; Fit Viewport Width</button>
     <button class="btn-tool" onclick="resetDiagramSize()">&#10562; Reset Size</button>
+    <span style="display:inline-flex;align-items:center;gap:4px">
+      <button class="btn-tool" onclick="diagFontSize(-1)" title="Decrease font size" style="font-weight:700;padding:3px 8px">A&#8722;</button>
+      <span id="btn-font-size-lbl" style="font-size:.72rem;color:#64748b;min-width:32px;text-align:center">100%</span>
+      <button class="btn-tool" onclick="diagFontSize(+1)" title="Increase font size" style="font-weight:700;padding:3px 8px">A+</button>
+    </span>
+    <span style="display:inline-flex;align-items:center;gap:4px;margin-left:4px">
+      <button class="btn-tool dl" onclick="downloadDiagram('png',false)" title="Download PNG in full colour">&#11015; PNG Color</button>
+      <button class="btn-tool dl" onclick="downloadDiagram('png',true)"  title="Download PNG in black &amp; white">&#11015; PNG B&amp;W</button>
+      <button class="btn-tool dl" onclick="downloadDiagram('svg',false)" title="Download SVG vector (colour)">&#11015; SVG Color</button>
+      <button class="btn-tool dl" onclick="downloadDiagram('svg',true)"  title="Download SVG vector (black &amp; white)">&#11015; SVG B&amp;W</button>
+    </span>
     <span style="font-size:.72rem;color:#94a3b8">Drag the &#8600; corner to resize in any direction</span>
   </div>
   <div id="diagram-wrap">{diagram}</div>
   <p class="legend">
     Drag any node to rearrange &nbsp;|&nbsp; Click a node to inspect its statistics &nbsp;|&nbsp;
+    &#128274; badge on LV toggles group drag &nbsp;|&nbsp;
+    Hover any arrow for value popup &nbsp;|&nbsp;
     Solid arrows: direct paths (green = sig. p&lt;0.05, red = ns) &nbsp;|&nbsp;
-    Dashed blue: indirect/mediation paths &nbsp;|&nbsp; Numbers on outer arrows: loadings &nbsp;|&nbsp;
-    Use &#8596; button or drag &#8600; corner to resize the diagram
+    Dashed arrows: indirect/mediation (blue = sig. p&lt;0.05, red = ns) &nbsp;|&nbsp; Numbers on outer arrows: loadings &nbsp;|&nbsp;
+    Use &#8596; button or drag &#8600; corner to resize
   </p>
 </div>
+<div id="line-tip" style="display:none;position:fixed;pointer-events:none;
+  background:white;border:1px solid #e2e8f0;border-radius:9px;
+  padding:10px 14px;font-size:0.77rem;z-index:9999;
+  box-shadow:0 4px 16px rgba(0,0,0,.14);min-width:170px;max-width:240px;
+  transition:opacity .08s"></div>
+
+{desc_html}
 
 <div class="grid3">
   <div class="card">
@@ -1201,6 +1676,8 @@ def generate_html(model, df_raw, measure, b_measure, items_measure,
 
 {items_section}
 
+{raw_data_section}
+
 <p class="legend" style="text-align:center;margin-top:8px">
   Generated by plscl.py
 </p>
@@ -1231,6 +1708,98 @@ function resetDiagramSize() {{
   btn.classList.remove('active');
   btn.textContent = '↔ Fit Viewport Width';
 }}
+/* ── diagram font size controls ── */
+function diagFontSize(delta) {{
+  if (typeof window._diagSetFsc !== 'function') return;
+  var next = Math.max(0.4, Math.min(3.0, (window._diagGetFsc()||1.0) + delta * 0.12));
+  window._diagSetFsc(next);
+  document.getElementById('btn-font-size-lbl').textContent = Math.round(next*100) + '%';
+}}
+
+/* ── diagram download (PNG or SVG, colour or B&W) ── */
+function _svgToBW(s) {{
+  /* Map each UI colour to a greyscale equivalent.
+     Significant paths → near-black; NS paths → medium grey;
+     fills/backgrounds → white; borders/indicators → light grey. */
+  return s
+    .replace(/#059669/gi, '#000000')   /* green  sig direct  → black        */
+    .replace(/#2563eb/gi, '#111111')   /* blue   sig indirect → near-black   */
+    .replace(/#3b82f6/gi, '#444444')   /* blue   LV stroke    → dark grey    */
+    .replace(/#1e40af/gi, '#000000')   /* dk-blue LV label    → black        */
+    .replace(/#1d4ed8/gi, '#000000')   /* selected blue       → black        */
+    .replace(/#ef4444/gi, '#888888')   /* red    ns paths     → mid grey     */
+    .replace(/#dc2626/gi, '#888888')   /* red    ns variant   → mid grey     */
+    .replace(/#374151/gi, '#000000')   /* indicator text      → black        */
+    .replace(/#64748b/gi, '#555555')   /* loading labels      → dk grey      */
+    .replace(/#94a3b8/gi, '#aaaaaa')   /* indicator arrows    → lt grey      */
+    .replace(/#6b7280/gi, '#888888')   /* lock badge text     → mid grey     */
+    .replace(/#eff6ff/gi, '#ffffff')   /* LV circle fill      → white        */
+    .replace(/#dbeafe/gi, '#eeeeee')   /* locked badge fill   → near-white   */
+    .replace(/#f1f5f9/gi, '#f5f5f5')   /* free badge fill     → near-white   */
+    .replace(/#f8fafc/gi, '#ffffff')   /* SVG background      → white        */
+    .replace(/#e2e8f0/gi, '#cccccc')   /* light borders       → lt grey      */
+    .replace(/#cbd5e1/gi, '#cccccc')   /* badge border        → lt grey      */
+    .replace(/fill="#555"/gi,   'fill="#000000"')
+    .replace(/stroke="#555"/gi, 'stroke="#000000"');
+}}
+
+function downloadDiagram(fmt, bw) {{
+  var svgEl  = document.getElementById('diagram-svg');
+  var vb     = svgEl.viewBox.baseVal;            /* 0 0 W H                 */
+  var clone  = svgEl.cloneNode(true);            /* deep clone, current state */
+
+  /* inject a white background rect so PNG has a solid background */
+  var bg = document.createElementNS('http://www.w3.org/2000/svg','rect');
+  bg.setAttribute('x','0'); bg.setAttribute('y','0');
+  bg.setAttribute('width', vb.width); bg.setAttribute('height', vb.height);
+  bg.setAttribute('fill','white');
+  clone.insertBefore(bg, clone.firstChild);
+
+  /* set explicit pixel dimensions (needed for canvas rasterisation) */
+  clone.setAttribute('width',  vb.width);
+  clone.setAttribute('height', vb.height);
+
+  var svgStr = new XMLSerializer().serializeToString(clone);
+  if (bw) svgStr = _svgToBW(svgStr);
+
+  if (fmt === 'svg') {{
+    /* ── SVG vector download ── */
+    svgStr = '<?xml version="1.0" encoding="UTF-8"?>' + svgStr;
+    var blob = new Blob([svgStr], {{type:'image/svg+xml;charset=utf-8'}});
+    var a = document.createElement('a');
+    a.download = bw ? 'diagram-bw.svg' : 'diagram-color.svg';
+    a.href = URL.createObjectURL(blob);
+    a.click();
+    setTimeout(function(){{ URL.revokeObjectURL(a.href); }}, 5000);
+    return;
+  }}
+
+  /* ── PNG raster download (2× for high-DPI / print quality) ── */
+  var sc   = 2;
+  var blob = new Blob([svgStr], {{type:'image/svg+xml;charset=utf-8'}});
+  var url  = URL.createObjectURL(blob);
+  var img  = new Image();
+  img.onload = function() {{
+    var cv  = document.createElement('canvas');
+    cv.width  = vb.width  * sc;
+    cv.height = vb.height * sc;
+    var ctx = cv.getContext('2d');
+    ctx.fillStyle = 'white';
+    ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.drawImage(img, 0, 0, cv.width, cv.height);
+    URL.revokeObjectURL(url);
+    var a = document.createElement('a');
+    a.download = bw ? 'diagram-bw.png' : 'diagram-color.png';
+    a.href = cv.toDataURL('image/png');
+    a.click();
+  }};
+  img.onerror = function() {{
+    URL.revokeObjectURL(url);
+    alert('PNG export failed in this browser.\\nTry the SVG buttons instead — SVG opens in any browser and can be saved from there.');
+  }};
+  img.src = url;
+}}
+
 document.getElementById('diagram-wrap').addEventListener('mouseup', function() {{
   _fitVP = false;
   var btn = document.getElementById('btn-fit-vp');
@@ -1239,13 +1808,19 @@ document.getElementById('diagram-wrap').addEventListener('mouseup', function() {
 }});
 
 /* ════ TABLE UTILITIES ════ */
+function _cellText(c) {{
+  // Collapse <br>/wrapped multi-line cell content (e.g. "71\\n36.0%") into a single
+  // line — TSV/CSV have no row-spanning-cell concept, so an embedded newline gets
+  // read by spreadsheet apps as a new row, shifting every following column.
+  return c.innerText.trim().replace(/\\s*[\\r\\n]+\\s*/g, ' ');
+}}
 function _tableToTSV(tbl) {{
   var rows = tbl.querySelectorAll('tr');
   var lines = [];
   rows.forEach(function(row) {{
     var cells = row.querySelectorAll('th, td');
     var parts = [];
-    cells.forEach(function(c) {{ parts.push(c.innerText.trim()); }});
+    cells.forEach(function(c) {{ parts.push(_cellText(c)); }});
     lines.push(parts.join('\\t'));
   }});
   return lines.join('\\n');
@@ -1257,7 +1832,7 @@ function _tableToCSV(tbl) {{
     var cells = row.querySelectorAll('th, td');
     var parts = [];
     cells.forEach(function(c) {{
-      var v = c.innerText.trim().replace(/"/g, '""');
+      var v = _cellText(c).replace(/"/g, '""');
       parts.push('"' + v + '"');
     }});
     lines.push(parts.join(','));
@@ -1297,6 +1872,53 @@ function downloadTableCSV(tbl, filename) {{
 }}
 function _safeSlug(str) {{
   return str.replace(/[^a-z0-9]+/gi, '_').replace(/^_|_$/g,'').toLowerCase() || 'table';
+}}
+
+/* ════ RAW DATA TABLE SORT ════ */
+var _rawSortCol = -1, _rawSortAsc = true;
+function sortRawTable(th) {{
+  var col = parseInt(th.getAttribute('data-col'));
+  if (_rawSortCol === col) {{ _rawSortAsc = !_rawSortAsc; }} else {{ _rawSortAsc = true; }}
+  _rawSortCol = col;
+  var tbody = document.getElementById('raw-data-body');
+  var rows = Array.from(tbody.querySelectorAll('tr'));
+  rows.sort(function(a, b) {{
+    var av = a.cells[col] ? a.cells[col].textContent.trim() : '';
+    var bv = b.cells[col] ? b.cells[col].textContent.trim() : '';
+    var an = parseFloat(av), bn = parseFloat(bv);
+    var cmp = (!isNaN(an) && !isNaN(bn)) ? (an - bn) : av.localeCompare(bv);
+    return _rawSortAsc ? cmp : -cmp;
+  }});
+  rows.forEach(function(r) {{ tbody.appendChild(r); }});
+  document.querySelectorAll('#raw-data-tbl th .sort-arrow').forEach(function(s) {{ s.innerHTML = '&#8597;'; }});
+  th.querySelector('.sort-arrow').innerHTML = _rawSortAsc ? '&#8593;' : '&#8595;';
+}}
+
+/* ── Statistik Deskriptif Item: sortable (e.g. by Mean) with reset to grouped order ── */
+var _itemsSortCol = -1, _itemsSortAsc = true;
+function sortItemsTable(th, col) {{
+  if (_itemsSortCol === col) {{ _itemsSortAsc = !_itemsSortAsc; }} else {{ _itemsSortAsc = true; }}
+  _itemsSortCol = col;
+  var tbody = document.getElementById('items-desc-body');
+  var rows = Array.from(tbody.querySelectorAll('tr'));
+  rows.sort(function(a, b) {{
+    var av = a.cells[col] ? a.cells[col].textContent.trim() : '';
+    var bv = b.cells[col] ? b.cells[col].textContent.trim() : '';
+    var an = parseFloat(av), bn = parseFloat(bv);
+    var cmp = (!isNaN(an) && !isNaN(bn)) ? (an - bn) : av.localeCompare(bv);
+    return _itemsSortAsc ? cmp : -cmp;
+  }});
+  rows.forEach(function(r) {{ tbody.appendChild(r); }});
+  document.querySelectorAll('#items-desc-tbl th .sort-arrow').forEach(function(s) {{ s.innerHTML = '&#8597;'; }});
+  th.querySelector('.sort-arrow').innerHTML = _itemsSortAsc ? '&#8593;' : '&#8595;';
+}}
+function resetItemsTable() {{
+  _itemsSortCol = -1; _itemsSortAsc = true;
+  var tbody = document.getElementById('items-desc-body');
+  var rows = Array.from(tbody.querySelectorAll('tr'));
+  rows.sort(function(a, b) {{ return (+a.dataset.row) - (+b.dataset.row); }});
+  rows.forEach(function(r) {{ tbody.appendChild(r); }});
+  document.querySelectorAll('#items-desc-tbl th .sort-arrow').forEach(function(s) {{ s.innerHTML = '&#8597;'; }});
 }}
 
 /* ════ AUTO-INJECT COPY + DOWNLOAD BUTTONS ════ */
@@ -1934,22 +2556,55 @@ def main():
     ap.add_argument('csv',   nargs='?', default=DEFAULT_CSV,
                     help=f'Input CSV data file (default: {DEFAULT_CSV})')
     ap.add_argument('model', nargs='?', default=DEFAULT_MODEL,
-                    help=f'Model definition .txt file (default: {DEFAULT_MODEL})')
-    ap.add_argument('--bootstrap', type=int, default=1000, metavar='N',
-                    help='Bootstrap iterations (default: 1000)')
+                    help=f'Model definition file: .py module with a MODEL dict, '
+                         f'or legacy .txt DSL (default: {DEFAULT_MODEL})')
+    ap.add_argument('--bootstrap', type=int, default=5000, metavar='N',
+                    help='Bootstrap iterations (default: 5000)')
+    ap.add_argument('--nrows', type=int, default=197, metavar='N',
+                    help='Max rows to use from CSV (default: 197)')
     ap.add_argument('--out', default=DEFAULT_OUT, metavar='DIR',
                     help=f'Output directory (default: {DEFAULT_OUT})')
+    ap.add_argument('--title', default=None, metavar='NAME',
+                    help='Run name shown at the top of index.html '
+                         '(default: current time as HH:MM, e.g. "14:32")')
     args = ap.parse_args()
+
+    if args.title is None:
+        args.title = datetime.now().strftime('%H:%M')
 
     os.makedirs(args.out, exist_ok=True)
 
-    print('Parsing model definition...')
-    model = parse_model(args.model)
+    print('Loading model definition...')
+    model = load_model(args.model)
     print(f'  LVs: {list(model["outer"].keys())}')
     print(f'  Paths: {[(h, f, t) for h, f, t in model["inner"]]}')
 
     print('Loading and preparing data...')
-    df_raw = pd.read_csv(args.csv, index_col=0)
+    df_raw = pd.read_csv(args.csv)
+    if str(df_raw.columns[0]).startswith('Unnamed'):
+        # Leading column is an unnamed row index (e.g. with_avg.csv), not data
+        df_raw = df_raw.set_index(df_raw.columns[0])
+        df_raw.index.name = None
+    else:
+        df_raw.index = range(len(df_raw))
+    if args.nrows and len(df_raw) > args.nrows:
+        print(f'  Limiting to first {args.nrows} rows (from {len(df_raw)})')
+        df_raw = df_raw.iloc[:args.nrows].copy()
+
+    # Load matching meta-input CSV for demographics (same filename, different dir)
+    meta_df = None
+    meta_path = os.path.join(
+        os.path.dirname(args.csv).replace('input', 'meta-input'),
+        os.path.basename(args.csv)
+    )
+    if os.path.isfile(meta_path):
+        meta_df = pd.read_csv(meta_path)
+        if args.nrows and len(meta_df) > args.nrows:
+            meta_df = meta_df.iloc[:args.nrows].copy()
+        print(f'  Loaded meta: {meta_path}  ({len(meta_df)} rows)')
+    else:
+        print(f'  No meta file found at {meta_path}, skipping demographics.')
+
     df = prepare_data(df_raw, model)
     print(f'  Shape: {df.shape}')
 
@@ -1976,9 +2631,12 @@ def main():
     print('Compiling LaTeX to PDF...')
     compile_latex(latex_dir)
 
+    print('Computing descriptive statistics...')
+    desc_html = compute_descriptive_stats(df, model, item_groups, meta_df)
+
     print('Generating HTML report...')
     generate_html(model, df_raw, measure, b_measure, items_measure,
-                  cr, ave, pvalues_df, layout, args.bootstrap, args.out)
+                  cr, ave, pvalues_df, layout, args.bootstrap, args.out, desc_html, args.title)
 
     print('Exporting validity tables...')
     export_validity(df, item_groups, model, args.out)

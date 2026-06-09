@@ -129,3 +129,47 @@ SIGNIFICANCE LEVELS
   **   p < 0.01
   *    p < 0.05
   ns   not significant (p >= 0.05)
+
+
+index.html INTERACTIVE FEATURES (added post-generation)
+--------------------------------------------------------
+Both output/index.html and the generator in plscl.py are kept in sync.
+
+Diagram container
+  - Resizable in all directions via CSS resize:both; default height fills
+    the viewport (calc(100vh - 180px)), width 100% of card.
+  - "Fit Viewport Width" button expands container to full browser width;
+    toggles back on second click.
+  - "Reset Size" button restores default dimensions.
+  - SVG uses viewBox so content scales correctly at any container size.
+  - svgPt() uses svg.viewBox.baseVal for accurate drag coordinates.
+
+Diagram — grouped drag (tether)
+  - Default: dragging an LV circle moves all its indicator boxes with it,
+    preserving their relative offsets (groupOffsets snapshot on mousedown).
+  - Each LV circle has a small lock badge (🔒 blue = grouped, 🔓 grey = free).
+    Click the badge to toggle per-LV; badge mousedown stops drag propagation.
+  - Works on mouse and touch events.
+  - Info panel reports current lock state when node is clicked.
+
+Diagram — arrow hover tooltips
+  - Every arrow has an invisible wide hit-area (transparent stroke-width 14/12)
+    stacked below the visible line; visible lines have pointer-events:none.
+  - Hovering shows a fixed-position popup (id="line-tip") near cursor.
+  - Popup content by edge type:
+      direct path    — hypothesis, from→to, coefficient, t-stat, p-value,
+                       significance, 95% CI
+      indirect path  — hypothesis, full chain A→B→C, estimate, t-stat,
+                       p-value, significance
+      indicator arrow — LV→indicator, full label, loading, weight,
+                        communality, redundancy
+  - Popup auto-flips left of cursor if near viewport right/bottom edge.
+
+Tables (all 11 tables in the report)
+  - "📋 Copy table" button above each table: copies tab-separated text to
+    clipboard (pastes with columns intact into Excel / Word / LibreOffice).
+    Falls back to execCommand for older browsers. Flashes green on success.
+  - "⬇ Download CSV" button: generates RFC-4180 CSV with UTF-8 BOM
+    (ensures correct encoding when opened in Excel), triggers download.
+    Filename derived from the nearest section heading.
+  - Buttons are auto-injected at DOMContentLoaded; no per-table HTML edits.

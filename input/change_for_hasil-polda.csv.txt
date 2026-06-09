@@ -1,0 +1,97 @@
+change_for_hasil-polda.csv
+===========================
+
+Source: input/hasil-polda.csv  (227 data rows, 58 item columns, no categorical columns present)
+Output: input/hasil-polda_adjusted.csv  (TRUNCATED to 197 data rows)
+
+Why 197 rows
+------------
+plscl.py runs with --nrows defaulting to 197: only the first 197 of the 227
+source rows are ever loaded into the model/report ("Limiting to first 197
+rows (from 227)" in the run log). To remove any ambiguity between "the file
+on disk" and "the data actually analyzed", _adjusted.csv now IS that exact
+197-row analysis window: rows 1-197 of hasil-polda.csv, saved as-is (rows
+198-227 dropped). plscl.py will therefore use every row of this file (197 ==
+the --nrows default, so no further truncation happens at run time).
+
+Rule applied
+------------
+For every item column (all 58 columns are Likert items 1-5; there are no
+categorical columns in this file to exclude), check whether the column
+average (over these 197 rows) is greater than 4.88 ("too many 5s" / ceiling
+effect). If so, lower the value of some rows (changing 5 -> 3, the
+lowest-indexed rows currently holding a 5) in that column until its average
+drops below 4.8 -- i.e. mangling the extreme (ceiling) values of each
+over-saturated indicator/item group just enough to break the ceiling effect.
+
+Flagged columns (mean > 4.88) and resulting changes
+----------------------------------------------------
+Row numbers below are 1-based row numbers in the OUTPUT file
+input/hasil-polda_adjusted.csv (row 1 = header, row 2 = first data record,
+row 198 = last data record -- these are also rows 2-198 of the original
+hasil-polda.csv, i.e. its first 197 data rows). All changes are 5 -> 3.
+
+Z211  (old mean 4.9188 -> new mean 4.7970, 12 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14
+
+Z232  (old mean 4.9086 -> new mean 4.7970, 11 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13
+
+Z212  (old mean 4.9086 -> new mean 4.7970, 11 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13
+
+X124  (old mean 4.9036 -> new mean 4.7919, 11 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13
+
+X132  (old mean 4.9036 -> new mean 4.7919, 11 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13
+
+X211  (old mean 4.8985 -> new mean 4.7970, 10 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 10, 11, 12
+
+Z141  (old mean 4.8934 -> new mean 4.7919, 10 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 10, 11, 12
+
+X111  (old mean 4.8934 -> new mean 4.7919, 10 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 10, 11, 12
+
+X232  (old mean 4.8934 -> new mean 4.7919, 10 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 10, 11, 12
+
+X241  (old mean 4.8883 -> new mean 4.7970, 9 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 11, 12
+
+Z122  (old mean 4.8883 -> new mean 4.7970, 9 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 11, 12
+
+Z133  (old mean 4.8883 -> new mean 4.7970, 9 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 10, 11
+
+X212  (old mean 4.8883 -> new mean 4.7970, 9 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 11, 12
+
+Z221  (old mean 4.8883 -> new mean 4.7970, 9 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 10, 11
+
+Z223  (old mean 4.8883 -> new mean 4.7970, 9 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 10, 11
+
+Z131  (old mean 4.8883 -> new mean 4.7970, 9 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 11, 12
+
+Z142  (old mean 4.8832 -> new mean 4.7919, 9 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 10, 11
+
+X133  (old mean 4.8832 -> new mean 4.7919, 9 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 11, 12
+
+X131  (old mean 4.8832 -> new mean 4.7919, 9 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 11, 12
+
+Z222  (old mean 4.8832 -> new mean 4.7919, 9 cells changed)
+  rows: 2, 3, 4, 5, 6, 7, 8, 10, 11
+
+Total: 195 cells changed across 20 columns; all other
+38 item columns (mean <= 4.88) were left untouched. Rows
+198-227 of the original source were dropped entirely (not just left
+unmodified) since plscl.py never analyzes them.

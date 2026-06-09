@@ -6,14 +6,21 @@ __pycache__/
 *.egg-info/
 unprepared/
 node_modules/
+
+# Virtual environments / installed libraries (use requirements.txt instead)
+venv/
+.venv/
+env/
+.env/
+.conda/
+
 # Jupyter
 .ipynb_checkpoints/
 
 # Generated outputs (recreated by running plscl.py)
-output/
+output*/
 
 # Input data files (survey CSVs may contain sensitive data)
-input/*.csv
 meta-input/
 # LaTeX build artifacts
 *.aux
