@@ -1979,6 +1979,355 @@ document.addEventListener('DOMContentLoaded', function() {{
     print(f'  Written: {out_path}')
 
 
+# ── DOCX Report ────────────────────────────────────────────────────────────────
+#
+# output/report.docx mirrors index.html in A4 portrait, with one exception:
+# the final section (Data Mentah / raw input data — the table actually fed
+# into the model) is switched to A4 landscape since it has many columns.
+
+def _docx_set_cell_bg(cell, hex_color):
+    from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+    shd = OxmlElement('w:shd')
+    shd.set(qn('w:fill'), hex_color)
+    cell._tc.get_or_add_tcPr().append(shd)
+
+
+def _docx_repeat_header(row):
+    from docx.oxml.ns import qn
+    from docx.oxml import OxmlElement
+    trPr = row._tr.get_or_add_trPr()
+    tblHeader = OxmlElement('w:tblHeader')
+    tblHeader.set(qn('w:val'), 'true')
+    trPr.append(tblHeader)
+
+
+def _df_to_docx_table(doc, df, index=True, index_label='', font_size=8, na_rep='—'):
+    from docx.shared import Pt
+
+    cols = ([index_label or (df.index.name or '')] if index else []) + [str(c) for c in df.columns]
+    table = doc.add_table(rows=1, cols=len(cols))
+    table.style = 'Table Grid'
+
+    hdr_cells = table.rows[0].cells
+    for i, c in enumerate(cols):
+        hdr_cells[i].text = c
+        _docx_set_cell_bg(hdr_cells[i], 'D9E1F2')
+        for p in hdr_cells[i].paragraphs:
+            for r in p.runs:
+                r.font.bold = True
+                r.font.size = Pt(font_size)
+    _docx_repeat_header(table.rows[0])
+
+    for idx, row in df.iterrows():
+        cells = table.add_row().cells
+        vals = [str(idx)] if index else []
+        for v in row.tolist():
+            if isinstance(v, float) and np.isnan(v):
+                vals.append(na_rep)
+            elif isinstance(v, (float, np.floating)):
+                vals.append(f'{v:.4f}')
+            else:
+                vals.append(str(v))
+        for i, v in enumerate(vals):
+            cells[i].text = v
+            for p in cells[i].paragraphs:
+                for r in p.runs:
+                    r.font.size = Pt(font_size)
+    return table
+
+
+def _ensure_diagram_png(outdir):
+    """Render output/latex/diagram.pdf to a PNG for embedding in the docx."""
+    pdf_path = os.path.join(outdir, 'latex', 'diagram.pdf')
+    if not os.path.isfile(pdf_path):
+        return None
+    png_prefix = os.path.join(outdir, 'latex', 'diagram')
+    try:
+        subprocess.run(
+            ['pdftoppm', '-png', '-r', '150', '-singlefile', pdf_path, png_prefix],
+            check=True, capture_output=True,
+        )
+        png_path = png_prefix + '.png'
+        return png_path if os.path.isfile(png_path) else None
+    except Exception as e:
+        print(f'  WARNING: could not render diagram PNG ({e})')
+        return None
+
+
+def _build_item_desc_df(df, model, item_groups):
+    """Plain (non-HTML) version of the per-item descriptive stats table."""
+    df_u = df.copy()
+    df_u.columns = df_u.columns.str.upper()
+    ind_labels = model.get('indicator_labels', {})
+    lv_labels = model.get('labels', {})
+
+    def _pct_row(s):
+        n = len(s)
+        vc = s.value_counts()
+        return {f'%{v}': (f'{100 * vc.get(v, 0) / n:.1f}' if n else '—') for v in range(1, 6)}
+
+    rows = []
+    for lv, indicators in model['outer'].items():
+        lv_label = lv_labels.get(lv, lv)
+        lv_series = []
+        for ind in indicators:
+            ind_u = ind.upper()
+            ind_label = ind_labels.get(ind_u, ind_u)
+            cols = [c for c in item_groups.get(ind_u, []) if c in df_u.columns]
+            ind_series = []
+            for col in cols:
+                s = pd.to_numeric(df_u[col], errors='coerce').dropna()
+                lv_series.append(s)
+                ind_series.append(s)
+                rows.append({
+                    'Item': col, 'Indikator': f'{ind_u} {ind_label}', 'LV': f'{lv} {lv_label}',
+                    'N': len(s), 'Mean': round(s.mean(), 2), 'SD': round(s.std(), 2),
+                    'Min': int(s.min()), 'Max': int(s.max()), **_pct_row(s),
+                })
+            if ind_series:
+                all_s = pd.concat(ind_series)
+                rows.append({
+                    'Item': f'↳ Rata-rata {ind_u}', 'Indikator': f'{ind_u} {ind_label}',
+                    'LV': f'{lv} {lv_label}', 'N': len(all_s), 'Mean': round(all_s.mean(), 2),
+                    'SD': round(all_s.std(), 2), 'Min': int(all_s.min()), 'Max': int(all_s.max()),
+                    **_pct_row(all_s),
+                })
+        if lv_series:
+            all_s = pd.concat(lv_series)
+            rows.append({
+                'Item': f'⇒ Rata-rata {lv}', 'Indikator': '—', 'LV': f'{lv} {lv_label}',
+                'N': len(all_s), 'Mean': round(all_s.mean(), 2), 'SD': round(all_s.std(), 2),
+                'Min': int(all_s.min()), 'Max': int(all_s.max()), **_pct_row(all_s),
+            })
+
+    return pd.DataFrame(rows)
+
+
+def _add_demographics(doc, meta_df):
+    cat_cols = {
+        'Jenis Kelamin':       'Jenis Kelamin (Sex)',
+        'Pendidikan Terakhir': 'Pendidikan Terakhir (Education)',
+        'Pangkat':             'Pangkat (Rank)',
+        'Status Perkawinan':   'Status Perkawinan (Marital Status)',
+    }
+    num_cols = {
+        'Usia Bapak/Ibu saat ini (Tahun)':       'Usia (Age, years)',
+        'Masa Kerja Bapak/Ibu saat ini (Tahun)': 'Masa Kerja (Tenure, years)',
+    }
+    n_total = len(meta_df)
+
+    for raw_col, display in cat_cols.items():
+        if raw_col not in meta_df.columns:
+            continue
+        s = meta_df[raw_col].astype(str).str.strip().str.title()
+        vc = s.value_counts()
+        cat_df = pd.DataFrame({'n': vc, '%': (100 * vc / n_total).round(1)})
+        cat_df.index.name = 'Kategori'
+        doc.add_heading(display, level=3)
+        _df_to_docx_table(doc, cat_df, font_size=9)
+
+    num_rows = []
+    for raw_col, display in num_cols.items():
+        if raw_col not in meta_df.columns:
+            continue
+        s = pd.to_numeric(meta_df[raw_col], errors='coerce').dropna()
+        if 'Usia' in raw_col:
+            s = s[(s >= 17) & (s <= 75)]
+        else:
+            s = s[(s >= 0) & (s <= 55)]
+        num_rows.append({
+            'Variabel': display, 'n*': len(s), 'Mean': round(s.mean(), 1),
+            'Median': round(s.median(), 1), 'SD': round(s.std(), 1),
+            'Min': int(s.min()), 'Max': int(s.max()),
+        })
+    if num_rows:
+        doc.add_heading('Numerik', level=3)
+        _df_to_docx_table(doc, pd.DataFrame(num_rows), index=False, font_size=9)
+        doc.add_paragraph('* outlier entries excluded from numeric summaries').italic = True
+
+
+def _add_pvalues_table(doc, pvalues_df):
+    from docx.shared import Pt
+
+    cols = ['Hyp', 'Path', 'Type', 'Estimate', 't-stat', 'p-value', 'Sig', '95% CI']
+    table = doc.add_table(rows=1, cols=len(cols))
+    table.style = 'Table Grid'
+    hdr_cells = table.rows[0].cells
+    for i, c in enumerate(cols):
+        hdr_cells[i].text = c
+        _docx_set_cell_bg(hdr_cells[i], 'D9E1F2')
+        for p in hdr_cells[i].paragraphs:
+            for r in p.runs:
+                r.font.bold = True
+                r.font.size = Pt(8)
+    _docx_repeat_header(table.rows[0])
+
+    for _, r in pvalues_df.iterrows():
+        t_str = f"{r['t']:.4f}" if not np.isnan(r['t']) else '—'
+        ci = (f"[{r['ci_lo']:.4f}, {r['ci_hi']:.4f}]"
+              if not np.isnan(r['ci_lo']) else '—')
+        vals = [
+            r['hypothesis'] or '—', r['path'], r['type'], f"{r['estimate']:.4f}",
+            t_str, fmt_p(r['p']), sig_stars(r['p']), ci,
+        ]
+        cells = table.add_row().cells
+        for i, v in enumerate(vals):
+            cells[i].text = str(v)
+            for p in cells[i].paragraphs:
+                for run in p.runs:
+                    run.font.size = Pt(8)
+    return table
+
+
+def _add_raw_data_table(doc, df_raw, page_width_cm=27.0):
+    from docx.shared import Cm, Pt
+
+    cols = list(df_raw.columns)
+    col_w = Cm(page_width_cm / len(cols))
+
+    table = doc.add_table(rows=1, cols=len(cols))
+    table.style = 'Table Grid'
+    table.autofit = False
+
+    hdr_cells = table.rows[0].cells
+    for i, c in enumerate(cols):
+        hdr_cells[i].text = str(c)
+        hdr_cells[i].width = col_w
+        _docx_set_cell_bg(hdr_cells[i], 'D9E1F2')
+        for p in hdr_cells[i].paragraphs:
+            for r in p.runs:
+                r.font.bold = True
+                r.font.size = Pt(6)
+    _docx_repeat_header(table.rows[0])
+
+    for row_vals in df_raw.itertuples(index=False):
+        cells = table.add_row().cells
+        for i, v in enumerate(row_vals):
+            cells[i].text = str(v)
+            cells[i].width = col_w
+            for p in cells[i].paragraphs:
+                for r in p.runs:
+                    r.font.size = Pt(6)
+
+    for i in range(len(cols)):
+        table.columns[i].width = col_w
+    return table
+
+
+def generate_docx(model, df_raw, measure, b_measure, items_measure,
+                   cr, ave, pvalues_df, layout, bootstrap_n, outdir,
+                   item_groups=None, meta_df=None, run_title=''):
+    from docx import Document
+    from docx.shared import Pt, Cm
+    from docx.enum.section import WD_ORIENT, WD_SECTION
+
+    doc = Document()
+    doc.styles['Normal'].font.name = 'Calibri'
+    doc.styles['Normal'].font.size = Pt(10)
+
+    sec = doc.sections[0]
+    sec.orientation = WD_ORIENT.PORTRAIT
+    sec.page_width, sec.page_height = Cm(21), Cm(29.7)
+    for m in ('top_margin', 'bottom_margin', 'left_margin', 'right_margin'):
+        setattr(sec, m, Cm(1.5))
+
+    n_obs = len(df_raw)
+    lv_list = ', '.join(model['outer'].keys())
+
+    doc.add_heading('PLS-SEM Analysis Report', level=0)
+    if run_title:
+        doc.add_heading(run_title, level=2)
+    doc.add_paragraph(
+        f'Bootstrap iterations: {bootstrap_n}  |  N = {n_obs} observations  |  '
+        f'Latent variables: {lv_list}'
+    )
+
+    # ── Structural Model Diagram ────────────────────────────────────────────
+    doc.add_heading('Structural Model Diagram', level=1)
+    diagram_png = _ensure_diagram_png(outdir)
+    if diagram_png:
+        doc.add_picture(diagram_png, width=Cm(18))
+    else:
+        doc.add_paragraph('(diagram image unavailable — compile latex/diagram.tex to PDF)')
+
+    # ── Descriptive Statistics ───────────────────────────────────────────────
+    if meta_df is not None:
+        doc.add_heading(f'Profil Responden (N = {len(meta_df)})', level=1)
+        _add_demographics(doc, meta_df)
+
+    if item_groups is not None:
+        doc.add_heading('Statistik Deskriptif Item (Rata-rata & Distribusi Respons)', level=1)
+        item_desc_df = _build_item_desc_df(df_raw.rename(columns=str.upper), model, item_groups)
+        _df_to_docx_table(doc, item_desc_df, index=False, font_size=6)
+
+    # ── Model Fit / R² / CR & AVE ─────────────────────────────────────────────
+    inner_sum = measure.inner_summary().round(4)
+    gof = measure.goodness_of_fit()
+    q2 = 1 - np.prod([1 - r for r in inner_sum['r_squared'] if r > 0])
+
+    doc.add_heading('Model Fit', level=1)
+    doc.add_paragraph(f'Goodness of Fit: {gof:.4f}')
+    doc.add_paragraph(f'Q² (Predictive Relevance): {q2:.4f}')
+
+    doc.add_heading('R² Summary', level=1)
+    _df_to_docx_table(doc, inner_sum[['type', 'r_squared', 'r_squared_adj']], index_label='LV')
+
+    cr_df = pd.DataFrame({'CR': cr, 'AVE': ave}).round(4)
+    cr_df.index.name = 'LV'
+    doc.add_heading('Composite Reliability & AVE', level=1)
+    _df_to_docx_table(doc, cr_df)
+
+    # ── Hypothesis Testing ────────────────────────────────────────────────────
+    doc.add_heading('Hypothesis Testing (Direct & Indirect Effects)', level=1)
+    _add_pvalues_table(doc, pvalues_df)
+
+    # ── Outer Loadings / Unidimensionality / Full Effects ────────────────────
+    doc.add_heading('Outer Loadings (Averaged Indicators)', level=1)
+    _df_to_docx_table(doc, measure.outer_model().round(4))
+
+    doc.add_heading('Unidimensionality', level=1)
+    _df_to_docx_table(doc, measure.unidimensionality().round(4))
+
+    doc.add_heading('Full Effects (Direct / Indirect / Total)', level=1)
+    _df_to_docx_table(doc, measure.effects().round(4))
+
+    # ── Cross-Loadings ─────────────────────────────────────────────────────────
+    doc.add_heading('Cross-Loadings', level=1)
+    _df_to_docx_table(doc, measure.crossloadings().round(4))
+
+    # ── Bootstrap Tables ───────────────────────────────────────────────────────
+    doc.add_heading('Bootstrap — Outer Loadings', level=1)
+    _df_to_docx_table(doc, b_measure.bootstrap().loading().round(4), font_size=7)
+
+    doc.add_heading('Bootstrap — Total Effects', level=1)
+    _df_to_docx_table(doc, b_measure.bootstrap().total_effects().round(4), font_size=7)
+
+    # ── Inner Model Full Summary ──────────────────────────────────────────────
+    doc.add_heading('Inner Model Full Summary', level=1)
+    _df_to_docx_table(doc, inner_sum, font_size=7)
+
+    # ── Per-Item Outer Loadings ────────────────────────────────────────────────
+    if items_measure is not None:
+        doc.add_heading('Per-Item Outer Loadings', level=1)
+        _df_to_docx_table(doc, items_measure.outer_model().round(4), font_size=7)
+
+    # ── Raw Data (landscape A4) ────────────────────────────────────────────────
+    land_sec = doc.add_section(WD_SECTION.NEW_PAGE)
+    land_sec.orientation = WD_ORIENT.LANDSCAPE
+    land_sec.page_width, land_sec.page_height = Cm(29.7), Cm(21)
+    for m in ('top_margin', 'bottom_margin', 'left_margin', 'right_margin'):
+        setattr(land_sec, m, Cm(1.0))
+
+    doc.add_heading(f'Data Mentah (Raw Data, N={n_obs})', level=1)
+    doc.add_paragraph(f'Kolom: {len(df_raw.columns)}  |  Baris: {n_obs}')
+    _add_raw_data_table(doc, df_raw)
+
+    out_path = os.path.join(outdir, 'report.docx')
+    doc.save(out_path)
+    print(f'  Written: {out_path}')
+
+
 # ── Validity Exports ──────────────────────────────────────────────────────────
 
 def export_validity(df, item_groups, model, outdir):
@@ -2638,6 +2987,11 @@ def main():
     generate_html(model, df_raw, measure, b_measure, items_measure,
                   cr, ave, pvalues_df, layout, args.bootstrap, args.out, desc_html, args.title)
 
+    print('Generating DOCX report...')
+    generate_docx(model, df_raw, measure, b_measure, items_measure,
+                  cr, ave, pvalues_df, layout, args.bootstrap, args.out,
+                  item_groups, meta_df, args.title)
+
     print('Exporting validity tables...')
     export_validity(df, item_groups, model, args.out)
 
@@ -2655,6 +3009,7 @@ def main():
 
     out_files = [
         'index.html',
+        'report.docx',
         'latex/diagram.tex', 'latex/diagram.pdf',
         'validitas_kor_koef_per_item.xlsx', 'Kolerasi-semua-item.xlsx', 'validitas_pairwise.xlsx',
         'avg_alpha.xlsx', 'sebaran.xlsx', 'grouping_cronbach_alpha.xlsx',
